@@ -1,0 +1,1039 @@
+# -*- coding: utf-8 -*-
+"""Зарядка — мини-уведомления Windows.
+
+Показывает плавные тосты:
+  * подключение / отключение зарядки — внизу, чуть выше кнопки «Пуск»;
+  * подключение / отключение устройств — сверху по центру.
+
+Окна без рамки, поверх всех приложений, без кнопок закрытия и сворачивания,
+не перетаскиваются и не ловят клики. В трее и на панели задач не висят.
+
+Запуск без консоли: start.bat
+Остановка:          стоп.bat
+"""
+
+import ctypes
+import datetime
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from ctypes import wintypes
+
+from PyQt6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QParallelAnimationGroup,
+    QPoint,
+    QPropertyAnimation,
+    QRectF,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PyQt6.QtWidgets import QApplication, QWidget
+
+# ---------------------------------------------------------------------------
+#  Общие настройки внешнего вида
+# ---------------------------------------------------------------------------
+
+CARD_BG = QColor(16, 18, 22, 236)
+CARD_BORDER = QColor(255, 255, 255, 30)
+TEXT_MAIN = QColor(244, 246, 250)
+TEXT_DIM = QColor(178, 184, 196)
+ACCENT_OK = QColor(56, 232, 141)
+ACCENT_OFF = QColor(255, 112, 112)
+ACCENT_CHARGE = (QColor(56, 232, 141), QColor(16, 168, 96))
+ACCENT_BATTERY = (QColor(255, 190, 92), QColor(226, 126, 34))
+
+HOLD_BATTERY_MS = 2400
+HOLD_DEVICE_MS = 2800
+BURST_MS = 900
+
+TOAST_FLAGS = (
+    Qt.WindowType.FramelessWindowHint
+    | Qt.WindowType.WindowStaysOnTopHint
+    | Qt.WindowType.Tool
+    | Qt.WindowType.WindowTransparentForInput
+    | Qt.WindowType.WindowDoesNotAcceptFocus
+    | Qt.WindowType.NoDropShadowWindowHint
+)
+
+
+def _font(px, weight=QFont.Weight.Normal):
+    f = QFont("Segoe UI")
+    f.setPixelSize(px)
+    f.setWeight(weight)
+    return f
+
+
+# ---------------------------------------------------------------------------
+#  Журнал (для отладки): %LOCALAPPDATA%\zaryadka\zaryadka.log
+# ---------------------------------------------------------------------------
+
+LOG_DIR = os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.dirname(os.path.abspath(__file__)), "zaryadka"
+)
+LOG_PATH = os.path.join(LOG_DIR, "zaryadka.log")
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with _log_lock:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                f.write("[%s] %s\n" % (stamp, msg))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+#  Базовый тост: плавное появление, пауза, плавное исчезновение
+# ---------------------------------------------------------------------------
+
+
+class Toast(QWidget):
+    offset_in = QPoint(0, 24)
+    offset_out = QPoint(0, 18)
+
+    def __init__(self):
+        super().__init__(None, TOAST_FLAGS)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setWindowOpacity(0.0)
+
+        self._home = QPoint(0, 0)
+        self._hold = QTimer(self)
+        self._hold.setSingleShot(True)
+        self._hold.timeout.connect(self._start_hide)
+        self._anim_in = None
+        self._anim_out = None
+
+    # -- позиционирование --------------------------------------------------
+    def _compute_home(self):
+        raise NotImplementedError
+
+    def place(self):
+        self._compute_home()
+        self.move(self._home)
+
+    # -- показ -------------------------------------------------------------
+    def present(self, hold_ms):
+        if self.isVisible() and self.windowOpacity() > 0.4:
+            self._hold.start(hold_ms)
+            return
+        self._compute_home()
+        start = self._home + self.offset_in
+        self.move(start)
+        self.setWindowOpacity(0.0)
+        self.show()
+        self.raise_()
+
+        group = QParallelAnimationGroup(self)
+        pos = QPropertyAnimation(self, b"pos", self)
+        pos.setDuration(300)
+        pos.setStartValue(start)
+        pos.setEndValue(self._home)
+        pos.setEasingCurve(QEasingCurve.Type.OutCubic)
+        op = QPropertyAnimation(self, b"windowOpacity", self)
+        op.setDuration(240)
+        op.setStartValue(0.0)
+        op.setEndValue(1.0)
+        group.addAnimation(pos)
+        group.addAnimation(op)
+        self._anim_in = group
+        group.start()
+        self._hold.start(hold_ms)
+
+    # -- скрытие -----------------------------------------------------------
+    def _start_hide(self):
+        end = self._home + self.offset_out
+        group = QParallelAnimationGroup(self)
+        pos = QPropertyAnimation(self, b"pos", self)
+        pos.setDuration(340)
+        pos.setStartValue(self.pos())
+        pos.setEndValue(end)
+        pos.setEasingCurve(QEasingCurve.Type.InCubic)
+        op = QPropertyAnimation(self, b"windowOpacity", self)
+        op.setDuration(340)
+        op.setStartValue(self.windowOpacity())
+        op.setEndValue(0.0)
+        group.addAnimation(pos)
+        group.addAnimation(op)
+        group.finished.connect(self.hide)
+        self._anim_out = group
+        group.start()
+
+    # -- отрисовка карточки ------------------------------------------------
+    def _paint_card(self, painter, radius=18.0):
+        w, h = float(self.width()), float(self.height())
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), radius, radius)
+        painter.fillPath(path, CARD_BG)
+        painter.setPen(QPen(CARD_BORDER, 1.0))
+        painter.drawPath(path)
+
+
+# ---------------------------------------------------------------------------
+#  Тост зарядки (внизу, над «Пуском»)
+# ---------------------------------------------------------------------------
+
+
+class BatteryToast(Toast):
+    offset_in = QPoint(0, 26)
+    offset_out = QPoint(0, 18)
+
+    def __init__(self):
+        super().__init__()
+        self._charging = True
+        self._percent = -1
+        self._text = ""
+        self._text_font = _font(15, QFont.Weight.DemiBold)
+
+    def set_state(self, charging, percent):
+        self._charging = bool(charging)
+        self._percent = percent
+        self._text = "Зарядка началась" if charging else "От батареи"
+        fm = QFontMetrics(self._text_font)
+        width = 10 + 44 + 13 + fm.horizontalAdvance(self._text) + 20
+        self.setFixedSize(int(width), 64)
+        self.update()
+
+    def _compute_home(self):
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        self._home = QPoint(avail.left() + 26, avail.bottom() - self.height() - 24)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_card(p)
+
+        square = QRectF(10.0, 10.0, 44.0, 44.0)
+        sq = QPainterPath()
+        sq.addRoundedRect(square, 14.0, 14.0)
+        top, bottom = ACCENT_CHARGE if self._charging else ACCENT_BATTERY
+        grad = QLinearGradient(square.topLeft(), square.bottomRight())
+        grad.setColorAt(0.0, top)
+        grad.setColorAt(1.0, bottom)
+        p.fillPath(sq, QBrush(grad))
+
+        glyph = square.adjusted(11.0, 11.0, -11.0, -11.0)
+        if self._charging:
+            self._draw_bolt(p, glyph)
+        else:
+            self._draw_battery(p, glyph, self._percent)
+
+        p.setFont(self._text_font)
+        p.setPen(TEXT_MAIN)
+        p.drawText(
+            QRectF(67.0, 0.0, float(self.width()) - 81.0, float(self.height())),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            self._text,
+        )
+
+    @staticmethod
+    def _draw_bolt(p, rect):
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        path = QPainterPath()
+        path.moveTo(x + w * 0.57, y + h * 0.10)
+        path.lineTo(x + w * 0.28, y + h * 0.55)
+        path.lineTo(x + w * 0.47, y + h * 0.55)
+        path.lineTo(x + w * 0.43, y + h * 0.90)
+        path.lineTo(x + w * 0.72, y + h * 0.43)
+        path.lineTo(x + w * 0.53, y + h * 0.43)
+        path.closeSubpath()
+        p.fillPath(path, QColor(255, 255, 255, 242))
+
+    @staticmethod
+    def _draw_battery(p, rect, percent):
+        body = QRectF(
+            rect.x() + rect.width() * 0.06,
+            rect.y() + rect.height() * 0.20,
+            rect.width() * 0.72,
+            rect.height() * 0.60,
+        )
+        pen = QPen(QColor(255, 255, 255, 236), 2.2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(body, 3.5, 3.5)
+
+        nub = QRectF(
+            body.right() + 2.0,
+            body.center().y() - body.height() * 0.18,
+            rect.width() * 0.10,
+            body.height() * 0.36,
+        )
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255, 236))
+        p.drawRoundedRect(nub, 1.6, 1.6)
+
+        if percent is not None and percent >= 0:
+            inner = body.adjusted(3.4, 3.4, -3.4, -3.4)
+            level = max(0.04, min(1.0, percent / 100.0))
+            p.setBrush(QColor(255, 255, 255, 236))
+            p.drawRoundedRect(
+                QRectF(inner.x(), inner.y(), inner.width() * level, inner.height()),
+                2.0,
+                2.0,
+            )
+
+
+# ---------------------------------------------------------------------------
+#  Тост устройств (сверху по центру)
+# ---------------------------------------------------------------------------
+
+
+class DeviceToast(Toast):
+    offset_in = QPoint(0, -22)
+    offset_out = QPoint(0, -26)
+
+    def __init__(self):
+        super().__init__()
+        self._title = ""
+        self._name = ""
+        self._accent = ACCENT_OK
+        self._title_font = _font(15, QFont.Weight.DemiBold)
+        self._name_font = _font(13)
+
+    def set_state(self, connected, name):
+        self._title = "Устройство подключено" if connected else "Устройство отключено"
+        self._name = name or "Устройство"
+        self._accent = ACCENT_OK if connected else ACCENT_OFF
+
+        fm_title = QFontMetrics(self._title_font)
+        fm_name = QFontMetrics(self._name_font)
+        text_w = max(
+            fm_title.horizontalAdvance(self._title),
+            min(fm_name.horizontalAdvance(self._name), 330),
+        )
+        width = 22 + 9 + 14 + text_w + 22
+        self.setFixedSize(int(width), 74)
+        self.update()
+
+    def _compute_home(self):
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        self._home = QPoint(
+            avail.left() + (avail.width() - self.width()) // 2,
+            avail.top() + 18,
+        )
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_card(p)
+
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._accent)
+        p.drawEllipse(QRectF(24.0, 33.5, 9.0, 9.0))
+
+        p.setFont(self._title_font)
+        p.setPen(TEXT_MAIN)
+        p.drawText(
+            QRectF(45.0, 12.0, float(self.width()) - 63.0, 30.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            self._title,
+        )
+
+        fm = QFontMetrics(self._name_font)
+        name = fm.elidedText(self._name, Qt.TextElideMode.ElideRight, self.width() - 63 - 6)
+        p.setFont(self._name_font)
+        p.setPen(TEXT_DIM)
+        p.drawText(
+            QRectF(45.0, 40.0, float(self.width()) - 63.0, 22.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            name,
+        )
+
+
+# ---------------------------------------------------------------------------
+#  Питание: GetSystemPowerStatus
+# ---------------------------------------------------------------------------
+
+
+class SYSTEM_POWER_STATUS(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", wintypes.DWORD),
+        ("BatteryFullLifeTime", wintypes.DWORD),
+    ]
+
+
+def read_power():
+    st = SYSTEM_POWER_STATUS()
+    if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+        return None
+    percent = st.BatteryLifePercent
+    if percent > 100:
+        percent = -1
+    return st.ACLineStatus, percent
+
+
+# ---------------------------------------------------------------------------
+#  Устройства: WM_DEVICECHANGE + имя через cfgmgr32
+# ---------------------------------------------------------------------------
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class DEVPROPKEY(ctypes.Structure):
+    _fields_ = [("fmtid", GUID), ("pid", wintypes.ULONG)]
+
+
+class DEV_BROADCAST_HDR(ctypes.Structure):
+    _fields_ = [
+        ("dbch_size", wintypes.DWORD),
+        ("dbch_devicetype", wintypes.DWORD),
+        ("dbch_reserved", wintypes.DWORD),
+    ]
+
+
+class DEV_BROADCAST_DEVICEINTERFACE(ctypes.Structure):
+    _fields_ = [
+        ("dbcc_size", wintypes.DWORD),
+        ("dbcc_devicetype", wintypes.DWORD),
+        ("dbcc_reserved", wintypes.DWORD),
+        ("dbcc_classguid", GUID),
+        ("dbcc_name", ctypes.c_wchar * 1),
+    ]
+
+
+class DEV_BROADCAST_VOLUME(ctypes.Structure):
+    _fields_ = [
+        ("dbcv_size", wintypes.DWORD),
+        ("dbcv_devicetype", wintypes.DWORD),
+        ("dbcv_reserved", wintypes.DWORD),
+        ("dbcv_unitmask", wintypes.DWORD),
+        ("dbcv_flags", wintypes.WORD),
+    ]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT),
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+        ("hIconSm", wintypes.HICON),
+    ]
+
+
+WM_DEVICECHANGE = 0x0219
+DBT_DEVICEARRIVAL = 0x8000
+DBT_DEVICEREMOVECOMPLETE = 0x8004
+DBT_DEVNODES_CHANGED = 0x0007
+DBT_DEVTYP_OEM = 0x00000000
+DBT_DEVTYP_VOLUME = 0x00000002
+DBT_DEVTYP_DEVICEINTERFACE = 0x00000005
+DBT_DEVTYP_HANDLE = 0x00000006
+DEVICE_NOTIFY_ALL_INTERFACE_CLASSES = 0x00000004
+DBTF_MEDIA = 0x0001
+DBTF_NET = 0x0002
+
+CR_SUCCESS = 0
+DEVPROP_TYPE_STRING = 0x00000012
+
+_FMTID_DEVICE = GUID(
+    0xA45C254E,
+    0xDF1C,
+    0x4EFD,
+    (ctypes.c_ubyte * 8)(0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0),
+)
+PK_FRIENDLY_NAME = DEVPROPKEY(_FMTID_DEVICE, 14)
+PK_CLASS = DEVPROPKEY(_FMTID_DEVICE, 9)
+PK_DEVICE_DESC = DEVPROPKEY(_FMTID_DEVICE, 2)
+
+_cfgmgr32 = ctypes.WinDLL("cfgmgr32", use_last_error=True)
+_cfgmgr32.CM_Locate_DevNodeW.argtypes = [
+    ctypes.POINTER(wintypes.DWORD),
+    wintypes.LPCWSTR,
+    wintypes.ULONG,
+]
+_cfgmgr32.CM_Locate_DevNodeW.restype = wintypes.LONG
+_cfgmgr32.CM_Get_DevNode_PropertyW.argtypes = [
+    wintypes.DWORD,
+    ctypes.POINTER(DEVPROPKEY),
+    ctypes.POINTER(wintypes.ULONG),
+    ctypes.POINTER(ctypes.c_ubyte),
+    ctypes.POINTER(wintypes.ULONG),
+    wintypes.ULONG,
+]
+_cfgmgr32.CM_Get_DevNode_PropertyW.restype = wintypes.LONG
+
+
+def _locate_devnode(instance_id):
+    """Находит devnode: сначала среди работающих, потом среди «фантомных»
+    (уже отключённых — чтобы всё равно узнать имя при отключении)."""
+    for flags in (0, 1):  # CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM
+        devinst = wintypes.DWORD(0)
+        rc = _cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(devinst), instance_id, flags)
+        if rc == CR_SUCCESS:
+            return devinst
+    return None
+
+
+def _devnode_prop(instance_id, key):
+    devinst = _locate_devnode(instance_id)
+    if devinst is None:
+        return None
+    prop_type = wintypes.ULONG(0)
+    size = wintypes.ULONG(0)
+    _cfgmgr32.CM_Get_DevNode_PropertyW(
+        devinst, ctypes.byref(key), ctypes.byref(prop_type), None, ctypes.byref(size), 0
+    )
+    if size.value == 0 or size.value > 8192:
+        return None
+    buf = (ctypes.c_ubyte * size.value)()
+    rc = _cfgmgr32.CM_Get_DevNode_PropertyW(
+        devinst, ctypes.byref(key), ctypes.byref(prop_type), buf, ctypes.byref(size), 0
+    )
+    if rc != CR_SUCCESS or prop_type.value != DEVPROP_TYPE_STRING:
+        return None
+    return bytes(buf[: size.value]).decode("utf-16-le", "replace").rstrip("\x00")
+
+
+def _instance_from_interface(path):
+    if not path:
+        return ""
+    s = path
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    cut = s.rfind("#")
+    if cut > 0:
+        s = s[:cut]
+    return s.replace("#", "\\")
+
+
+def _device_info(path):
+    instance = _instance_from_interface(path)
+    if not instance:
+        return None
+    name = _devnode_prop(instance, PK_FRIENDLY_NAME) or _devnode_prop(instance, PK_DEVICE_DESC) or ""
+    cls = _devnode_prop(instance, PK_CLASS) or ""
+    return {"id": instance, "name": name.strip(), "cls": cls.strip()}
+
+
+def _volume_name(letter):
+    root = letter + ":\\"
+    buf = ctypes.create_unicode_buffer(261)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0)
+    label = buf.value.strip() if ok else ""
+    if label:
+        return "%s (%s:)" % (label, letter)
+    return "Съёмный диск (%s:)" % letter
+
+
+def _volume_infos(unitmask, flags):
+    if flags & DBTF_NET:
+        return []
+    out = []
+    for bit in range(26):
+        if unitmask & (1 << bit):
+            letter = chr(ord("A") + bit)
+            out.append({"id": "VOLUME:" + letter, "name": _volume_name(letter), "cls": "Volume"})
+    return out
+
+
+class DeviceWatcher(QObject):
+    """Слушает WM_DEVICECHANGE в отдельном потоке и отдаёт сигналы в Qt."""
+
+    changed = pyqtSignal(object, object)  # (added, removed) — списки словарей
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread = None
+        self._hwnd = None
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._run, name="device-watcher", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            self._message_loop()
+        except Exception:
+            # Тихо: уведомления об устройствах просто не будут показываться.
+            pass
+
+    def _message_loop(self):
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.DefWindowProcW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t
+        user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+        user32.RegisterClassExW.restype = wintypes.ATOM
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG),
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.UINT,
+        ]
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = ctypes.c_ssize_t
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == WM_DEVICECHANGE:
+                try:
+                    if wparam in (DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE) and lparam:
+                        header = ctypes.cast(lparam, ctypes.POINTER(DEV_BROADCAST_HDR)).contents
+                        dtype = header.dbch_devicetype
+                        if dtype == DBT_DEVTYP_DEVICEINTERFACE:
+                            iface = ctypes.cast(
+                                lparam, ctypes.POINTER(DEV_BROADCAST_DEVICEINTERFACE)
+                            ).contents
+                            name_addr = (
+                                ctypes.addressof(iface)
+                                + DEV_BROADCAST_DEVICEINTERFACE.dbcc_name.offset
+                            )
+                            path = ctypes.wstring_at(name_addr)
+                            info = _device_info(path)
+                            log("EVENT iface wparam=0x%04X path=%s -> %r" % (wparam, path, info))
+                            if info:
+                                if wparam == DBT_DEVICEARRIVAL:
+                                    self.changed.emit([info], [])
+                                else:
+                                    self.changed.emit([], [info])
+                        elif dtype == DBT_DEVTYP_VOLUME:
+                            vol = ctypes.cast(
+                                lparam, ctypes.POINTER(DEV_BROADCAST_VOLUME)
+                            ).contents
+                            infos = _volume_infos(vol.dbcv_unitmask, vol.dbcv_flags)
+                            log("EVENT volume wparam=0x%04X mask=0x%X flags=0x%X -> %r"
+                                % (wparam, vol.dbcv_unitmask, vol.dbcv_flags, infos))
+                            if infos:
+                                if wparam == DBT_DEVICEARRIVAL:
+                                    self.changed.emit(infos, [])
+                                else:
+                                    self.changed.emit([], infos)
+                        else:
+                            log("EVENT other wparam=0x%04X devicetype=%d" % (wparam, dtype))
+                except Exception as exc:
+                    log("EVENT error: %r" % (exc,))
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        proc = WNDPROC(wnd_proc)
+
+        hinst = kernel32.GetModuleHandleW(None)
+        wc = WNDCLASSEXW()
+        wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        wc.lpfnWndProc = proc
+        wc.hInstance = hinst
+        wc.lpszClassName = "ZaryadkaDeviceWatcher"
+        user32.RegisterClassExW(ctypes.byref(wc))
+
+        hwnd = user32.CreateWindowExW(
+            0, wc.lpszClassName, "", 0, 0, 0, 0, 0, None, None, hinst, None
+        )
+        if not hwnd:
+            log("watcher: CreateWindowExW failed err=%d" % ctypes.get_last_error())
+            return
+        self._hwnd = hwnd
+
+        iface = DEV_BROADCAST_DEVICEINTERFACE()
+        iface.dbcc_size = ctypes.sizeof(DEV_BROADCAST_DEVICEINTERFACE)
+        iface.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE
+        hnotify = user32.RegisterDeviceNotificationW(
+            hwnd, ctypes.byref(iface), DEVICE_NOTIFY_ALL_INTERFACE_CLASSES
+        )
+        log("watcher: hwnd=%s hnotify=%s err=%d"
+            % (hwnd, hnotify, ctypes.get_last_error()))
+
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
+# ---------------------------------------------------------------------------
+#  Фильтр «шума» и выбор самого понятного имени из пачки событий
+# ---------------------------------------------------------------------------
+
+# Что НЕ показываем никогда: хабы, контроллеры, «составные USB», встроенное
+# Bluetooth-радио, сетевые/сервисные узлы BT (RFCOMM, PAN, AVRCP, Hands-Free,
+# GATT-службы, SMS/SIM и т.п.) — всё это перечисляется при включении радио
+# и не является «устройством, которое ты воткнул».
+EXCLUDE_RE = re.compile(
+    r"(root hub|корневой usb|usb hub|usb-концентратор|концентратор usb|"
+    r"универсальный usb-концентратор|составное usb|composite device|"
+    r"host controller|хост-контроллер|расширяемый хост|enumerator|"
+    r"usb 2\.0|usb 3\.0|usb 3\.1|usb 3\.2|"
+    r"bluetooth radio|радио bluetooth|wireless bluetooth|"
+    r"generic volume|volume shadow|"
+    r"usb-устройство ввода|usb input device|"
+    r"bluetooth device \(|rfcomm|personal area|tdi\b|"
+    r"hands-free|avrcp|транспорт|a2dp|"
+    r"служба|профиль доступа|профиль атрибутов|gatt|"
+    r"gateway|sms/mms|sim-карт|nearby|"
+    r"периферическое устройство bluetooth|универсальная служба атрибутов)",
+    re.IGNORECASE,
+)
+
+# Какие классы устройств считаем «настоящим» подключаемым устройством.
+ALLOWED_CLASSES = {
+    "WPD",
+    "PortableDevice",
+    "DiskDrive",
+    "Volume",
+    "AudioEndpoint",
+    "Bluetooth",
+    "HIDClass",
+    "Keyboard",
+    "Mouse",
+    "Camera",
+    "Image",
+    "Printer",
+    "USB",
+    "USBDevice",
+}
+
+CLASS_RANK = {
+    "WPD": 0,
+    "PortableDevice": 0,
+    "DiskDrive": 1,
+    "Volume": 2,
+    "AudioEndpoint": 3,
+    "Bluetooth": 4,
+    "Camera": 5,
+    "Image": 5,
+    "Printer": 5,
+    "HIDClass": 6,
+    "Keyboard": 6,
+    "Mouse": 6,
+    "USB": 7,
+    "USBDevice": 7,
+}
+
+# Порог «массового перечисления» (включение/выключение Bluetooth-радио,
+# перезапуск USB-стека и т.п.): столько событий/имён за одну пачку — это не
+# одно устройство, а шум перечисления. После такого — пауза, чтобы не сыпать
+# случайными тостами.
+BULK_EVENTS = 40
+BULK_NAMES = 3
+MUTE_AFTER_BULK_S = 8.0
+
+
+def _candidate(dev):
+    """Имя, если устройство похоже на настоящее и понятное человеку, иначе None."""
+    name = (dev.get("name") or "").strip()
+    cls = (dev.get("cls") or "").strip()
+    if not name or cls not in ALLOWED_CLASSES:
+        return None
+    if EXCLUDE_RE.search(name):
+        return None
+    return name
+
+
+def collect_names(devices):
+    """Уникальные имена-кандидаты в порядке приоритета классов."""
+    ordered = sorted(
+        devices,
+        key=lambda d: CLASS_RANK.get((d.get("cls") or "").strip(), 99),
+    )
+    names = []
+    for dev in ordered:
+        name = _candidate(dev)
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+# ---------------------------------------------------------------------------
+#  Приложение
+# ---------------------------------------------------------------------------
+
+
+class App(QObject):
+    def __init__(self):
+        super().__init__()
+        self.battery = BatteryToast()
+        self.device = DeviceToast()
+
+        self._last_ac = None
+        self._add_burst = []
+        self._remove_burst = []
+        self._pending_removal = None
+        self._names = {}
+        self._mute_until = 0.0
+        self._last_shown = (None, None, 0.0)
+
+        self._power_timer = QTimer(self)
+        self._power_timer.setInterval(700)
+        self._power_timer.timeout.connect(self._poll_power)
+        self._power_timer.start()
+
+        self._burst = QTimer(self)
+        self._burst.setSingleShot(True)
+        self._burst.timeout.connect(self._flush_devices)
+
+        self._chain = QTimer(self)
+        self._chain.setSingleShot(True)
+        self._chain.timeout.connect(self._flush_devices)
+
+        self.watcher = DeviceWatcher(self)
+        self.watcher.changed.connect(self._on_devices)
+        self.watcher.start()
+
+    # -- питание -----------------------------------------------------------
+    def _poll_power(self):
+        state = read_power()
+        if state is None:
+            return
+        ac, percent = state
+        if self._last_ac is None:
+            self._last_ac = ac
+            return
+        if ac != self._last_ac:
+            self._last_ac = ac
+            log("POWER ac=%d pct=%d (%s)" % (ac, percent, "charging" if ac == 1 else "battery"))
+            self.battery.set_state(ac == 1, percent)
+            self.battery.present(HOLD_BATTERY_MS)
+
+    # -- устройства --------------------------------------------------------
+    def _on_devices(self, added, removed):
+        log(
+            "APP added=%r removed=%r"
+            % (
+                [(d.get("name"), d.get("cls")) for d in added],
+                [(d.get("name"), d.get("cls")) for d in removed],
+            )
+        )
+        for dev in added:
+            self._names[dev.get("id")] = dev.get("name")
+            self._add_burst.append(dev)
+        for dev in removed:
+            dev = dict(dev)
+            if not dev.get("name"):
+                dev["name"] = self._names.get(dev.get("id")) or ""
+            self._names.pop(dev.get("id"), None)
+            self._remove_burst.append(dev)
+        self._burst.start(BURST_MS)
+
+    def _flush_devices(self):
+        added, removed = self._add_burst, self._remove_burst
+        self._add_burst, self._remove_burst = [], []
+        pending = self._pending_removal
+        self._pending_removal = None
+
+        add_names = collect_names(added)
+        rem_names = collect_names(removed)
+        if pending and pending not in rem_names:
+            rem_names.insert(0, pending)
+
+        now = time.monotonic()
+        bulk = (
+            len(added) + len(removed) > BULK_EVENTS
+            or len(add_names) > BULK_NAMES
+            or len(rem_names) > BULK_NAMES
+        )
+        log(
+            "BURST events=%d add_names=%r rem_names=%r bulk=%s muted=%s"
+            % (
+                len(added) + len(removed),
+                add_names,
+                rem_names,
+                bulk,
+                now < self._mute_until,
+            )
+        )
+        if bulk:
+            # Перечисление кучи устройств разом (радио BT, USB-стек и т.п.) —
+            # не повод сыпать тостами; заодно притихнем на несколько секунд.
+            self._mute_until = now + MUTE_AFTER_BULK_S
+            return
+        if now < self._mute_until:
+            return
+
+        best_add = add_names[0] if add_names else None
+        best_rem = rem_names[0] if rem_names else None
+
+        if best_add and best_rem:
+            self._show(True, best_add, now)
+            self._pending_removal = best_rem
+            self._chain.start(HOLD_DEVICE_MS + 500)
+        elif best_add:
+            self._show(True, best_add, now)
+        elif best_rem:
+            self._show(False, best_rem, now)
+
+    def _show(self, connected, name, now):
+        kind = bool(connected)
+        last_kind, last_name, last_at = self._last_shown
+        if last_kind is kind and last_name == name and now - last_at < 4.0:
+            log("TOAST skipped duplicate %s %r" % ("on" if kind else "off", name))
+            return
+        self._last_shown = (kind, name, now)
+        log("TOAST %s %r" % ("on" if kind else "off", name))
+        self.device.set_state(kind, name)
+        self.device.present(HOLD_DEVICE_MS)
+
+
+# ---------------------------------------------------------------------------
+#  Демо-режим для проверки вида (python app.py --test)
+# ---------------------------------------------------------------------------
+
+
+def run_demo(app: QApplication):
+    controller = App()
+
+    def show_charge():
+        controller.battery.set_state(True, 76)
+        controller.battery.present(3000)
+
+    def show_device_on():
+        controller.device.set_state(True, "Redmi Note 14S")
+        controller.device.present(3000)
+
+    def show_battery():
+        controller.battery.set_state(False, 76)
+        controller.battery.present(3000)
+
+    def show_device_off():
+        controller.device.set_state(False, "Redmi Note 14S")
+        controller.device.present(3000)
+
+    QTimer.singleShot(400, show_charge)
+    QTimer.singleShot(2300, show_device_on)
+    QTimer.singleShot(4300, show_battery)
+    QTimer.singleShot(6300, show_device_off)
+    QTimer.singleShot(11000, app.quit)
+    return controller
+
+
+# ---------------------------------------------------------------------------
+#  Автозагрузка: при каждом запуске сами прописываемся в Startup
+# ---------------------------------------------------------------------------
+
+
+def _pythonw_exe():
+    """Путь к pythonw.exe (без консоли), даже если запущено через python.exe."""
+    exe = os.path.abspath(sys.executable)
+    if os.path.basename(exe).lower() == "python.exe":
+        candidate = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(candidate):
+            return candidate
+    return exe
+
+
+def ensure_autostart():
+    """Создаёт/обновляет ярлык Zaryadka.lnk в папке автозагрузки Windows.
+
+    Запуск через pythonw.exe, поэтому при входе в Windows консоль не мелькает.
+    Ошибки не страшны — просто пишем в журнал.
+    """
+    try:
+        if not sys.platform.startswith("win"):
+            return
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return
+        startup = os.path.join(
+            appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
+        )
+        lnk = os.path.join(startup, "Zaryadka.lnk")
+        app = os.path.abspath(__file__)
+        target = _pythonw_exe()
+        env = dict(os.environ)
+        env["ZARYADKA_LNK"] = lnk
+        env["ZARYADKA_TARGET"] = target
+        env["ZARYADKA_ARGS"] = '"%s"' % app
+        env["ZARYADKA_WORKDIR"] = os.path.dirname(app)
+        script = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            "$s = $ws.CreateShortcut($env:ZARYADKA_LNK); "
+            "$s.TargetPath = $env:ZARYADKA_TARGET; "
+            "$s.Arguments = $env:ZARYADKA_ARGS; "
+            "$s.WorkingDirectory = $env:ZARYADKA_WORKDIR; "
+            "$s.WindowStyle = 7; "
+            "$s.Save()"
+        )
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ],
+            env=env,
+            creationflags=flags,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20,
+        )
+        log("autostart: rc=%d target=%s" % (res.returncode, target))
+    except Exception as exc:
+        log("autostart error: %r" % (exc,))
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+
+    if "--test" in sys.argv:
+        run_demo(app)
+        return app.exec()
+
+    log("=== start pid=%d ===" % os.getpid())
+    if "--no-autostart" not in sys.argv:
+        threading.Thread(target=ensure_autostart, name="autostart", daemon=True).start()
+    controller = App()
+    app._controller = controller
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
