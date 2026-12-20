@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import wave
+import winreg
 from ctypes import wintypes
 
 from PyQt6.QtCore import (
@@ -62,6 +63,8 @@ ACCENT_OFF = QColor(255, 112, 112)
 ACCENT_CHARGE = (QColor(56, 232, 141), QColor(16, 168, 96))
 ACCENT_BATTERY = (QColor(255, 190, 92), QColor(226, 126, 34))
 ACCENT_LOW = (QColor(255, 106, 106), QColor(196, 34, 48))
+ACCENT_CAMERA = QColor(92, 170, 255)
+ACCENT_MIC = QColor(186, 130, 255)
 
 HOLD_BATTERY_MS = 2400
 HOLD_DEVICE_MS = 2800
@@ -474,10 +477,11 @@ class DeviceToast(Toast):
         self._title_font = _font(15, QFont.Weight.DemiBold)
         self._name_font = _font(13)
 
-    def set_state(self, connected, name):
-        self._title = "Устройство подключено" if connected else "Устройство отключено"
-        self._name = name or "Устройство"
-        self._accent = ACCENT_OK if connected else ACCENT_OFF
+    def set_status(self, title, subtitle, accent):
+        """Любая верхняя плашка: заголовок, подпись, цвет точки."""
+        self._title = title
+        self._name = subtitle or ""
+        self._accent = accent
 
         fm_title = QFontMetrics(self._title_font)
         fm_name = QFontMetrics(self._name_font)
@@ -488,6 +492,13 @@ class DeviceToast(Toast):
         width = 22 + 9 + 14 + text_w + 22
         self.setFixedSize(int(width), 74)
         self.update()
+
+    def set_state(self, connected, name):
+        self.set_status(
+            "Устройство подключено" if connected else "Устройство отключено",
+            name or "Устройство",
+            ACCENT_OK if connected else ACCENT_OFF,
+        )
 
     def _compute_home(self):
         avail = QGuiApplication.primaryScreen().availableGeometry()
@@ -949,6 +960,135 @@ def collect_names(devices):
 
 
 # ---------------------------------------------------------------------------
+#  Камера и микрофон: кто прямо сейчас их использует
+#  (журнал ConsentStore в реестре Windows 10/11)
+# ---------------------------------------------------------------------------
+
+CONSENT_ROOT = (
+    r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore"
+)
+
+MEDIA_APP_NAMES = {
+    "chrome": "Google Chrome",
+    "msedge": "Microsoft Edge",
+    "firefox": "Mozilla Firefox",
+    "browser": "Браузер",
+    "telegram": "Telegram",
+    "discord": "Discord",
+    "zoom": "Zoom",
+    "obs64": "OBS Studio",
+    "obs32": "OBS Studio",
+    "skype": "Skype",
+    "teams": "Microsoft Teams",
+    "ms-teams": "Microsoft Teams",
+    "whatsapp": "WhatsApp",
+    "max": "MAX",
+    "max-service": "MAX",
+    "code": "Visual Studio Code",
+    "javaw": "Minecraft",
+    "java": "Java",
+    "python": "Python",
+    "pythonw": "Python",
+    "windowscamera": "Камера",
+    "whatsappdesktop": "WhatsApp",
+    "turbowarpdesktop": "TurboWarp",
+    "windowssecurity": "Безопасность Windows",
+}
+
+_media_name_cache = {}
+
+
+def _reg_active_start(path):
+    """FILETIME запуска, если приложение СЕЙЧАС использует камеру/микрофон."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+            start, _ = winreg.QueryValueEx(k, "LastUsedTimeStart")
+            stop, _ = winreg.QueryValueEx(k, "LastUsedTimeStop")
+    except OSError:
+        return None
+    try:
+        start_i, stop_i = int(start), int(stop)
+    except (TypeError, ValueError):
+        return None
+    if start_i > 0 and stop_i == 0:
+        return start_i
+    return None
+
+
+def _media_app_name(raw, nonpackaged):
+    key = (nonpackaged, raw)
+    if key in _media_name_cache:
+        return _media_name_cache[key]
+    if nonpackaged:
+        path = raw.replace("#", "\\")
+        low = path.lower()
+        exe = os.path.basename(path).lower()
+        stem = exe[:-4] if exe.endswith(".exe") else exe
+        if "yandexbrowser" in low:
+            name = "Яндекс Браузер"
+        elif "minecraft" in low:
+            name = "Minecraft"
+        elif "capcut" in low:
+            name = "CapCut"
+        elif "nvidia" in low:
+            name = "NVIDIA"
+        else:
+            name = (
+                MEDIA_APP_NAMES.get(stem)
+                or MEDIA_APP_NAMES.get(stem.replace("-", " "))
+                or (stem[:1].upper() + stem[1:] if stem else "Приложение")
+            )
+    else:
+        tail = raw.split("_")[0].split(".")[-1]
+        low = tail.lower()
+        name = MEDIA_APP_NAMES.get(low) or re.sub(r"(?<=[a-z])(?=[A-Z])", " ", tail)
+    _media_name_cache[key] = name
+    return name
+
+
+def active_consent_apps(subkey):
+    """Список (время_запуска, имя_приложения), кто сейчас использует
+    камеру ('webcam') или микрофон ('microphone')."""
+    base = CONSENT_ROOT + "\\" + subkey
+    active = []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, base)
+    except OSError:
+        return active
+    with root:
+        idx = 0
+        while True:
+            try:
+                child = winreg.EnumKey(root, idx)
+            except OSError:
+                break
+            idx += 1
+            child_path = base + "\\" + child
+            if child.lower() == "nonpackaged":
+                try:
+                    np = winreg.OpenKey(winreg.HKEY_CURRENT_USER, child_path)
+                except OSError:
+                    continue
+                with np:
+                    j = 0
+                    while True:
+                        try:
+                            app_key = winreg.EnumKey(np, j)
+                        except OSError:
+                            break
+                        j += 1
+                        st = _reg_active_start(child_path + "\\" + app_key)
+                        if st:
+                            active.append((st, _media_app_name(app_key, True)))
+            else:
+                st = _reg_active_start(child_path)
+                if st:
+                    active.append((st, _media_app_name(child, False)))
+    active.sort(reverse=True)
+    return active
+
+
+# ---------------------------------------------------------------------------
 #  Приложение
 # ---------------------------------------------------------------------------
 
@@ -963,6 +1103,7 @@ class App(QObject):
 
         self._last_ac = None
         self._low_warned = False
+        self._media_prev = {}
         self._add_burst = []
         self._remove_burst = []
         self._pending_removal = None
@@ -974,6 +1115,11 @@ class App(QObject):
         self._power_timer.setInterval(700)
         self._power_timer.timeout.connect(self._poll_power)
         self._power_timer.start()
+
+        self._media_timer = QTimer(self)
+        self._media_timer.setInterval(600)
+        self._media_timer.timeout.connect(self._poll_media)
+        self._media_timer.start()
 
         self._burst = QTimer(self)
         self._burst.setSingleShot(True)
@@ -1024,6 +1170,49 @@ class App(QObject):
             self._low_warned = False
         elif percent is not None and 0 <= percent <= LOW_BATTERY_PCT:
             self._show_low(percent)
+
+    # -- камера и микрофон -------------------------------------------------
+    def _show_media(self, category, on, app):
+        if category == "camera":
+            title = "Камера включена" if on else "Камера выключена"
+            accent = ACCENT_CAMERA if on else ACCENT_OFF
+        else:
+            title = "Микрофон подключен" if on else "Микрофон отключен"
+            accent = ACCENT_MIC if on else ACCENT_OFF
+        log("MEDIA TOAST %s %r app=%r" % (category, title, app))
+        self.device.set_status(title, app, accent)
+        self.device.present(HOLD_DEVICE_MS)
+        play_sound("device_on" if on else "device_off")
+
+    def _poll_media(self):
+        events = []
+        for category, subkey in (("camera", "webcam"), ("microphone", "microphone")):
+            active = active_consent_apps(subkey)
+            app = active[0][1] if active else None
+            if category not in self._media_prev:
+                self._media_prev[category] = app
+                if app:
+                    log("MEDIA initial %s active app=%r" % (category, app))
+                continue
+            prev = self._media_prev[category]
+            if app == prev:
+                continue
+            self._media_prev[category] = app
+            log("MEDIA %s %r -> %r" % (category, prev, app))
+            if app:
+                events.append((category, True, app))
+            else:
+                events.append((category, False, prev or "Приложение"))
+        # Если камера и микрофон включились разом (Zoom, Discord и т.п.) —
+        # показываем плашки по очереди, а не одну поверх другой.
+        for i, (category, on, app) in enumerate(events):
+            if i == 0:
+                self._show_media(category, on, app)
+            else:
+                QTimer.singleShot(
+                    i * (HOLD_DEVICE_MS + 400),
+                    lambda c=category, o=on, a=app: self._show_media(c, o, a),
+                )
 
     # -- устройства --------------------------------------------------------
     def _on_devices(self, added, removed):
@@ -1138,12 +1327,24 @@ def run_demo(app: QApplication):
         controller.low.present(3800)
         play_sound("low")
 
+    def show_camera():
+        controller.device.set_status("Камера включена", "Google Chrome", ACCENT_CAMERA)
+        controller.device.present(3000)
+        play_sound("device_on")
+
+    def show_mic():
+        controller.device.set_status("Микрофон подключен", "OBS Studio", ACCENT_MIC)
+        controller.device.present(3000)
+        play_sound("device_on")
+
     QTimer.singleShot(400, show_charge)
     QTimer.singleShot(2300, show_device_on)
     QTimer.singleShot(4300, show_battery)
     QTimer.singleShot(6300, show_device_off)
     QTimer.singleShot(8300, show_low)
-    QTimer.singleShot(13500, app.quit)
+    QTimer.singleShot(9800, show_camera)
+    QTimer.singleShot(13200, show_mic)
+    QTimer.singleShot(17400, app.quit)
     return controller
 
 
