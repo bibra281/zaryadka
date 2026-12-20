@@ -14,12 +14,15 @@
 
 import ctypes
 import datetime
+import math
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
+import wave
 from ctypes import wintypes
 
 from PyQt6.QtCore import (
@@ -58,10 +61,15 @@ ACCENT_OK = QColor(56, 232, 141)
 ACCENT_OFF = QColor(255, 112, 112)
 ACCENT_CHARGE = (QColor(56, 232, 141), QColor(16, 168, 96))
 ACCENT_BATTERY = (QColor(255, 190, 92), QColor(226, 126, 34))
+ACCENT_LOW = (QColor(255, 106, 106), QColor(196, 34, 48))
 
 HOLD_BATTERY_MS = 2400
 HOLD_DEVICE_MS = 2800
+HOLD_LOW_MS = 3800
 BURST_MS = 900
+LOW_BATTERY_PCT = 20
+SOUND_ENABLED = True
+SOUND_VOLUME = 0.22
 
 TOAST_FLAGS = (
     Qt.WindowType.FramelessWindowHint
@@ -100,6 +108,89 @@ def log(msg):
                 f.write("[%s] %s\n" % (stamp, msg))
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+#  Звуки событий: короткие «дзынь»/«пиу» через winsound (WAV делаем сами)
+# ---------------------------------------------------------------------------
+
+SOUND_RATE = 22050
+SOUND_DIR = os.path.join(LOG_DIR, "sounds")
+
+# Ноты: (частота Гц, длительность мс); 0 — пауза.
+SOUND_NOTES = {
+    "charge_on": [(659.25, 90), (880.0, 90), (1318.51, 190)],
+    "charge_off": [(880.0, 100), (659.25, 130), (493.88, 190)],
+    "device_on": [(783.99, 80), (1046.5, 140)],
+    "device_off": [(1046.5, 80), (698.46, 160)],
+    "low": [(987.77, 130), (0, 70), (987.77, 130), (0, 70), (783.99, 230)],
+}
+_sounds_ready = False
+
+
+def _synth_wav(path, notes):
+    frames = bytearray()
+    attack = 0.006
+    att_n = max(1, int(attack * SOUND_RATE))
+    rel_n = max(1, int(0.015 * SOUND_RATE))
+    for freq, dur_ms in notes:
+        n = max(1, int(SOUND_RATE * dur_ms / 1000.0))
+        if freq <= 0:
+            frames.extend(b"\x00\x00" * n)
+            continue
+        phase = 0.0
+        step = 2.0 * math.pi * freq / SOUND_RATE
+        for i in range(n):
+            env = math.exp(-3.4 * i / n)
+            if i < att_n:
+                env *= i / att_n
+            if i > n - rel_n:
+                env *= (n - i) / rel_n
+            val = math.sin(phase) + 0.32 * math.sin(2.0 * phase)
+            phase += step
+            sample = int(max(-1.0, min(1.0, val * env * SOUND_VOLUME / 1.32)) * 32767)
+            frames += struct.pack("<h", sample)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        with wave.open(f, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SOUND_RATE)
+            w.writeframes(bytes(frames))
+
+
+def _ensure_sounds():
+    global _sounds_ready
+    if _sounds_ready:
+        return
+    _sounds_ready = True
+    if not SOUND_ENABLED:
+        return
+    for name, notes in SOUND_NOTES.items():
+        path = os.path.join(SOUND_DIR, name + ".wav")
+        try:
+            if not os.path.exists(path):
+                _synth_wav(path, notes)
+        except Exception as exc:
+            log("sound synth error %s: %r" % (name, exc))
+
+
+def play_sound(name):
+    if not SOUND_ENABLED:
+        return
+    try:
+        _ensure_sounds()
+        path = os.path.join(SOUND_DIR, name + ".wav")
+        if not os.path.exists(path):
+            return
+        import winsound
+
+        winsound.PlaySound(
+            path,
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+        )
+    except Exception as exc:
+        log("sound error %s: %r" % (name, exc))
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +385,76 @@ class BatteryToast(Toast):
                 2.0,
                 2.0,
             )
+
+
+# ---------------------------------------------------------------------------
+#  Тост «критический заряд» (внизу слева, как зарядка)
+# ---------------------------------------------------------------------------
+
+
+class LowBatteryToast(Toast):
+    offset_in = QPoint(0, 26)
+    offset_out = QPoint(0, 18)
+
+    def __init__(self):
+        super().__init__()
+        self._percent = -1
+        self._title = "Критический заряд ниже %d%%" % LOW_BATTERY_PCT
+        self._sub = ""
+        self._title_font = _font(15, QFont.Weight.DemiBold)
+        self._sub_font = _font(13)
+
+    def set_state(self, percent):
+        self._percent = percent
+        self._title = "Критический заряд ниже %d%%" % LOW_BATTERY_PCT
+        if percent is not None and percent >= 0:
+            self._sub = "Поставьте на зарядку! · осталось %d%%" % percent
+        else:
+            self._sub = "Поставьте на зарядку!"
+        fm_title = QFontMetrics(self._title_font)
+        fm_sub = QFontMetrics(self._sub_font)
+        text_w = max(
+            fm_title.horizontalAdvance(self._title),
+            fm_sub.horizontalAdvance(self._sub),
+        )
+        self.setFixedSize(int(10 + 44 + 13 + text_w + 20), 74)
+        self.update()
+
+    def _compute_home(self):
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        self._home = QPoint(avail.left() + 26, avail.bottom() - self.height() - 24)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_card(p)
+
+        square = QRectF(10.0, 15.0, 44.0, 44.0)
+        sq = QPainterPath()
+        sq.addRoundedRect(square, 14.0, 14.0)
+        top, bottom = ACCENT_LOW
+        grad = QLinearGradient(square.topLeft(), square.bottomRight())
+        grad.setColorAt(0.0, top)
+        grad.setColorAt(1.0, bottom)
+        p.fillPath(sq, QBrush(grad))
+
+        glyph = square.adjusted(11.0, 11.0, -11.0, -11.0)
+        BatteryToast._draw_battery(p, glyph, self._percent)
+
+        p.setFont(self._title_font)
+        p.setPen(TEXT_MAIN)
+        p.drawText(
+            QRectF(67.0, 12.0, float(self.width()) - 81.0, 30.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            self._title,
+        )
+        p.setFont(self._sub_font)
+        p.setPen(TEXT_DIM)
+        p.drawText(
+            QRectF(67.0, 40.0, float(self.width()) - 81.0, 22.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            self._sub,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -797,8 +958,11 @@ class App(QObject):
         super().__init__()
         self.battery = BatteryToast()
         self.device = DeviceToast()
+        self.low = LowBatteryToast()
+        _ensure_sounds()
 
         self._last_ac = None
+        self._low_warned = False
         self._add_burst = []
         self._remove_burst = []
         self._pending_removal = None
@@ -824,6 +988,15 @@ class App(QObject):
         self.watcher.start()
 
     # -- питание -----------------------------------------------------------
+    def _show_low(self, percent):
+        if self._low_warned:
+            return
+        self._low_warned = True
+        log("LOW pct=%r -> warning" % (percent,))
+        self.low.set_state(percent)
+        self.low.present(HOLD_LOW_MS)
+        play_sound("low")
+
     def _poll_power(self):
         state = read_power()
         if state is None:
@@ -831,12 +1004,26 @@ class App(QObject):
         ac, percent = state
         if self._last_ac is None:
             self._last_ac = ac
-            return
-        if ac != self._last_ac:
+        elif ac != self._last_ac:
             self._last_ac = ac
             log("POWER ac=%d pct=%d (%s)" % (ac, percent, "charging" if ac == 1 else "battery"))
-            self.battery.set_state(ac == 1, percent)
-            self.battery.present(HOLD_BATTERY_MS)
+            low_now = (
+                ac == 0
+                and percent is not None
+                and 0 <= percent <= LOW_BATTERY_PCT
+            )
+            if low_now:
+                # Вместо «От батареи» сразу показываем критический заряд.
+                self._show_low(percent)
+            else:
+                self.battery.set_state(ac == 1, percent)
+                self.battery.present(HOLD_BATTERY_MS)
+                play_sound("charge_on" if ac == 1 else "charge_off")
+
+        if ac == 1:
+            self._low_warned = False
+        elif percent is not None and 0 <= percent <= LOW_BATTERY_PCT:
+            self._show_low(percent)
 
     # -- устройства --------------------------------------------------------
     def _on_devices(self, added, removed):
@@ -915,6 +1102,7 @@ class App(QObject):
         log("TOAST %s %r" % ("on" if kind else "off", name))
         self.device.set_state(kind, name)
         self.device.present(HOLD_DEVICE_MS)
+        play_sound("device_on" if kind else "device_off")
 
 
 # ---------------------------------------------------------------------------
@@ -928,24 +1116,34 @@ def run_demo(app: QApplication):
     def show_charge():
         controller.battery.set_state(True, 76)
         controller.battery.present(3000)
+        play_sound("charge_on")
 
     def show_device_on():
         controller.device.set_state(True, "Redmi Note 14S")
         controller.device.present(3000)
+        play_sound("device_on")
 
     def show_battery():
         controller.battery.set_state(False, 76)
         controller.battery.present(3000)
+        play_sound("charge_off")
 
     def show_device_off():
         controller.device.set_state(False, "Redmi Note 14S")
         controller.device.present(3000)
+        play_sound("device_off")
+
+    def show_low():
+        controller.low.set_state(15)
+        controller.low.present(3800)
+        play_sound("low")
 
     QTimer.singleShot(400, show_charge)
     QTimer.singleShot(2300, show_device_on)
     QTimer.singleShot(4300, show_battery)
     QTimer.singleShot(6300, show_device_off)
-    QTimer.singleShot(11000, app.quit)
+    QTimer.singleShot(8300, show_low)
+    QTimer.singleShot(13500, app.quit)
     return controller
 
 
