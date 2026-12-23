@@ -9,16 +9,17 @@
 не перетаскиваются и не ловят клики. В трее и на панели задач не висят.
 
 Запуск без консоли: start.bat
-Остановка:          стоп.bat
+Настройки и управление (запуск/остановка/перезапуск, автозагрузка, тест):
+                    настройки.bat
 """
 
 import ctypes
 import datetime
+import json
 import math
 import os
 import re
 import struct
-import subprocess
 import sys
 import threading
 import time
@@ -99,6 +100,8 @@ LOG_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.dirname(os.path.abspath(__file__)), "zaryadka"
 )
 LOG_PATH = os.path.join(LOG_DIR, "zaryadka.log")
+SETTINGS_PATH = os.path.join(LOG_DIR, "settings.json")
+PID_PATH = os.path.join(LOG_DIR, "zaryadka.pid")
 _log_lock = threading.Lock()
 
 
@@ -111,6 +114,84 @@ def log(msg):
                 f.write("[%s] %s\n" % (stamp, msg))
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+#  Пользовательские настройки: %LOCALAPPDATA%\zaryadka\settings.json
+#  (меняются через settings_app.py / «настройки.bat»)
+# ---------------------------------------------------------------------------
+
+
+def _clamp(value, lo, hi, fallback):
+    try:
+        if isinstance(value, bool):
+            return fallback
+        num = float(value)
+        if num != num:  # NaN
+            return fallback
+        return max(lo, min(hi, num))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _parse_color(value, fallback):
+    if not isinstance(value, str):
+        return fallback
+    c = QColor(value)
+    return c if c.isValid() else fallback
+
+
+def load_user_settings():
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def apply_user_settings():
+    """Накладывает settings.json на константы модуля (неизвестные ключи игнорируются)."""
+    global HOLD_BATTERY_MS, HOLD_DEVICE_MS, HOLD_LOW_MS, BURST_MS
+    global LOW_BATTERY_PCT, SOUND_ENABLED, SOUND_VOLUME
+    global CARD_BG, ACCENT_CHARGE, ACCENT_BATTERY, ACCENT_LOW, ACCENT_CAMERA, ACCENT_MIC
+
+    s = load_user_settings()
+    if not s:
+        return
+
+    HOLD_BATTERY_MS = int(round(_clamp(s.get("hold_battery_ms"), 500, 15000, HOLD_BATTERY_MS)))
+    HOLD_DEVICE_MS = int(round(_clamp(s.get("hold_device_ms"), 500, 15000, HOLD_DEVICE_MS)))
+    HOLD_LOW_MS = int(round(_clamp(s.get("hold_low_ms"), 1000, 15000, HOLD_LOW_MS)))
+    BURST_MS = int(round(_clamp(s.get("burst_ms"), 150, 5000, BURST_MS)))
+    LOW_BATTERY_PCT = int(round(_clamp(s.get("low_battery_pct"), 2, 50, LOW_BATTERY_PCT)))
+    if "sound_enabled" in s:
+        SOUND_ENABLED = bool(s["sound_enabled"])
+    SOUND_VOLUME = _clamp(s.get("sound_volume"), 0.0, 1.0, SOUND_VOLUME)
+
+    if "card_opacity" in s:
+        alpha = int(round(_clamp(s.get("card_opacity"), 100, 255, CARD_BG.alpha())))
+        CARD_BG = QColor(CARD_BG.red(), CARD_BG.green(), CARD_BG.blue(), alpha)
+
+    ACCENT_CAMERA = _parse_color(s.get("camera_color"), ACCENT_CAMERA)
+    ACCENT_MIC = _parse_color(s.get("mic_color"), ACCENT_MIC)
+
+    def pair(key, current):
+        vals = s.get(key)
+        if not isinstance(vals, (list, tuple)) or len(vals) != 2:
+            return current
+        return (
+            _parse_color(vals[0], current[0]),
+            _parse_color(vals[1], current[1]),
+        )
+
+    ACCENT_CHARGE = pair("charge_colors", ACCENT_CHARGE)
+    ACCENT_BATTERY = pair("battery_colors", ACCENT_BATTERY)
+    ACCENT_LOW = pair("low_colors", ACCENT_LOW)
+    log("settings applied: %r" % (sorted(s.keys()),))
+
+
+apply_user_settings()
 
 
 # ---------------------------------------------------------------------------
@@ -1349,73 +1430,27 @@ def run_demo(app: QApplication):
 
 
 # ---------------------------------------------------------------------------
-#  Автозагрузка: при каждом запуске сами прописываемся в Startup
+#  PID-файл: по нему окно настроек понимает, запущена ли «Зарядка»
 # ---------------------------------------------------------------------------
 
 
-def _pythonw_exe():
-    """Путь к pythonw.exe (без консоли), даже если запущено через python.exe."""
-    exe = os.path.abspath(sys.executable)
-    if os.path.basename(exe).lower() == "python.exe":
-        candidate = os.path.join(os.path.dirname(exe), "pythonw.exe")
-        if os.path.exists(candidate):
-            return candidate
-    return exe
-
-
-def ensure_autostart():
-    """Создаёт/обновляет ярлык Zaryadka.lnk в папке автозагрузки Windows.
-
-    Запуск через pythonw.exe, поэтому при входе в Windows консоль не мелькает.
-    Ошибки не страшны — просто пишем в журнал.
-    """
+def _write_pid():
     try:
-        if not sys.platform.startswith("win"):
-            return
-        appdata = os.environ.get("APPDATA")
-        if not appdata:
-            return
-        startup = os.path.join(
-            appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup"
-        )
-        lnk = os.path.join(startup, "Zaryadka.lnk")
-        app = os.path.abspath(__file__)
-        target = _pythonw_exe()
-        env = dict(os.environ)
-        env["ZARYADKA_LNK"] = lnk
-        env["ZARYADKA_TARGET"] = target
-        env["ZARYADKA_ARGS"] = '"%s"' % app
-        env["ZARYADKA_WORKDIR"] = os.path.dirname(app)
-        script = (
-            "$ws = New-Object -ComObject WScript.Shell; "
-            "$s = $ws.CreateShortcut($env:ZARYADKA_LNK); "
-            "$s.TargetPath = $env:ZARYADKA_TARGET; "
-            "$s.Arguments = $env:ZARYADKA_ARGS; "
-            "$s.WorkingDirectory = $env:ZARYADKA_WORKDIR; "
-            "$s.WindowStyle = 7; "
-            "$s.Save()"
-        )
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        res = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ],
-            env=env,
-            creationflags=flags,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=20,
-        )
-        log("autostart: rc=%d target=%s" % (res.returncode, target))
-    except Exception as exc:
-        log("autostart error: %r" % (exc,))
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(PID_PATH, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def _clear_pid():
+    try:
+        with open(PID_PATH, "r", encoding="ascii") as f:
+            owner = f.read().strip()
+        if owner == str(os.getpid()):
+            os.remove(PID_PATH)
+    except OSError:
+        pass
 
 
 def main():
@@ -1427,11 +1462,13 @@ def main():
         return app.exec()
 
     log("=== start pid=%d ===" % os.getpid())
-    if "--no-autostart" not in sys.argv:
-        threading.Thread(target=ensure_autostart, name="autostart", daemon=True).start()
+    _write_pid()
     controller = App()
     app._controller = controller
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        _clear_pid()
 
 
 if __name__ == "__main__":
