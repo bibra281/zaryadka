@@ -43,9 +43,10 @@ WAV генерируются автоматически в `%LOCALAPPDATA%\zarya
 2. Запустить **`start.bat`** (двойной клик). Консоль не появится — приложение стартует в фоне
    как `pythonw.exe`.
 3. **Зависимости скачиваются сами при первом запуске**: `start.bat` (и `настройки.bat`) проверяют
-   `PyQt6` и `winrt-*`; если чего-то нет — выполняют
-   `py -m pip install -r requirements.txt` (нужен интернет), затем запускают приложение.
-   Вручную: `py -m pip install -r requirements.txt`.
+   лаунчер `py`, версию Python 3.10+, затем импорт `PyQt6` и `winrt-*`; если чего-то нет —
+   выполняют `py -3 -m pip install --user -r requirements.txt` (нужен интернет), затем запускают
+   приложение. Вручную: `py -m pip install -r requirements.txt`.
+   Проверка идёт через `py -3`, а не `python`, поэтому заглушка Microsoft Store не мешает.
    (`winrt-*` нужны только для уведомлений о музыке; без них остальное работает, а в лог
    пишется `media: winrt unavailable`.)
 
