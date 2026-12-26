@@ -44,6 +44,8 @@ DEFAULTS = {
     "low_battery_pct": 20,
     "sound_enabled": True,
     "sound_volume": 0.22,
+    "wifi_enabled": True,
+    "music_enabled": True,
     "card_opacity": 236,
     "camera_color": "#5caaff",
     "mic_color": "#ba82ff",
@@ -95,8 +97,9 @@ def load_settings():
 
     for key, lo, hi, _step, _label, _fmt in SLIDERS:
         data[key] = int(round(_clamp(raw.get(key), lo, hi, DEFAULTS[key])))
-    if "sound_enabled" in raw:
-        data["sound_enabled"] = bool(raw["sound_enabled"])
+    for key in ("sound_enabled", "wifi_enabled", "music_enabled"):
+        if key in raw:
+            data[key] = bool(raw[key])
     data["sound_volume"] = round(_clamp(raw.get("sound_volume"), 0.0, 1.0, DEFAULTS["sound_volume"]), 3)
     data["card_opacity"] = int(round(_clamp(raw.get("card_opacity"), 100, 255, DEFAULTS["card_opacity"])))
     data["camera_color"] = _valid_color(raw.get("camera_color"), DEFAULTS["camera_color"])
@@ -288,7 +291,7 @@ def restart_zaryadka():
 
 
 def start_test():
-    """Демо-режим «Зарядки» (~17 с, 7 плашек) с текущими настройками."""
+    """Демо-режим «Зарядки» (~22 с, 9 плашек) с текущими настройками."""
     subprocess.Popen(
         [_pythonw_exe(), os.path.join(BASE_DIR, "app.py"), "--test"],
         cwd=BASE_DIR,
@@ -401,7 +404,7 @@ class SettingsWindow(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowTitle("Настройки — Зарядка")
-        self.setFixedSize(700, 860)
+        self.setFixedSize(700, 930)
         self.setStyleSheet(QSS)
 
         root = QVBoxLayout(self)
@@ -463,6 +466,19 @@ class SettingsWindow(QWidget):
         self.volume_row.slider.setSingleStep(5)
         sound_layout.addWidget(self.volume_row)
         root.addWidget(sound_card)
+
+        # --- События -----------------------------------------------------------
+        events_card, events_layout = self._card("События")
+        erow = QHBoxLayout()
+        erow.setSpacing(24)
+        self.wifi_cb = QCheckBox("Wi-Fi: подключён / отключён")
+        self.music_cb = QCheckBox("Музыка: трек и обложка")
+        for cb in (self.wifi_cb, self.music_cb):
+            cb.setCursor(Qt.CursorShape.PointingHandCursor)
+            erow.addWidget(cb)
+        erow.addStretch(1)
+        events_layout.addLayout(erow)
+        root.addWidget(events_card)
 
         # --- Цвета ------------------------------------------------------------
         color_card, color_layout = self._card("Цвета и прозрачность")
@@ -578,6 +594,8 @@ class SettingsWindow(QWidget):
         self.sound_cb.setChecked(bool(data["sound_enabled"]))
         self.volume_row.set_value(int(round(data["sound_volume"] * 100)))
         self._update_sound_enabled(data["sound_enabled"])
+        self.wifi_cb.setChecked(bool(data["wifi_enabled"]))
+        self.music_cb.setChecked(bool(data["music_enabled"]))
         self.opacity_row.set_value(int(data["card_opacity"]))
         self.camera_btn.set_color(data["camera_color"])
         self.mic_btn.set_color(data["mic_color"])
@@ -597,6 +615,8 @@ class SettingsWindow(QWidget):
             "low_battery_pct": self.rows["low_battery_pct"].value(),
             "sound_enabled": bool(self.sound_cb.isChecked()),
             "sound_volume": round(self.volume_row.value() / 100.0, 2),
+            "wifi_enabled": bool(self.wifi_cb.isChecked()),
+            "music_enabled": bool(self.music_cb.isChecked()),
             "card_opacity": self.opacity_row.value(),
             "camera_color": self.camera_btn.color(),
             "mic_color": self.mic_btn.color(),
@@ -701,7 +721,7 @@ class SettingsWindow(QWidget):
         except Exception as exc:
             self._set_status("Не удалось запустить тест: %s" % exc, "err")
             return
-        self._set_status("Тест запущен: 7 плашек примерно на 17 секунд", "ok")
+        self._set_status("Тест запущен: 9 плашек примерно на 22 секунды", "ok")
 
     def _reset_clicked(self):
         self._load_into_controls(load_settings_from_defaults())

@@ -13,6 +13,7 @@
                     настройки.bat
 """
 
+import asyncio
 import ctypes
 import datetime
 import json
@@ -20,6 +21,7 @@ import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -48,6 +50,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
 )
 from PyQt6.QtWidgets import QApplication, QWidget
 
@@ -66,6 +69,7 @@ ACCENT_BATTERY = (QColor(255, 190, 92), QColor(226, 126, 34))
 ACCENT_LOW = (QColor(255, 106, 106), QColor(196, 34, 48))
 ACCENT_CAMERA = QColor(92, 170, 255)
 ACCENT_MIC = QColor(186, 130, 255)
+ACCENT_WIFI = QColor(76, 201, 240)
 
 HOLD_BATTERY_MS = 2400
 HOLD_DEVICE_MS = 2800
@@ -74,6 +78,8 @@ BURST_MS = 900
 LOW_BATTERY_PCT = 20
 SOUND_ENABLED = True
 SOUND_VOLUME = 0.22
+WIFI_ENABLED = True
+MUSIC_ENABLED = True
 
 TOAST_FLAGS = (
     Qt.WindowType.FramelessWindowHint
@@ -154,6 +160,7 @@ def apply_user_settings():
     """Накладывает settings.json на константы модуля (неизвестные ключи игнорируются)."""
     global HOLD_BATTERY_MS, HOLD_DEVICE_MS, HOLD_LOW_MS, BURST_MS
     global LOW_BATTERY_PCT, SOUND_ENABLED, SOUND_VOLUME
+    global WIFI_ENABLED, MUSIC_ENABLED
     global CARD_BG, ACCENT_CHARGE, ACCENT_BATTERY, ACCENT_LOW, ACCENT_CAMERA, ACCENT_MIC
 
     s = load_user_settings()
@@ -168,6 +175,10 @@ def apply_user_settings():
     if "sound_enabled" in s:
         SOUND_ENABLED = bool(s["sound_enabled"])
     SOUND_VOLUME = _clamp(s.get("sound_volume"), 0.0, 1.0, SOUND_VOLUME)
+    if "wifi_enabled" in s:
+        WIFI_ENABLED = bool(s["wifi_enabled"])
+    if "music_enabled" in s:
+        MUSIC_ENABLED = bool(s["music_enabled"])
 
     if "card_opacity" in s:
         alpha = int(round(_clamp(s.get("card_opacity"), 100, 255, CARD_BG.alpha())))
@@ -613,6 +624,97 @@ class DeviceToast(Toast):
             QRectF(45.0, 40.0, float(self.width()) - 63.0, 22.0),
             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
             name,
+        )
+
+
+# ---------------------------------------------------------------------------
+#  Тост «Сейчас играет»: обложка + название + исполнитель (внизу слева)
+# ---------------------------------------------------------------------------
+
+
+class MusicToast(Toast):
+    offset_in = QPoint(0, 26)
+    offset_out = QPoint(0, 18)
+
+    def __init__(self):
+        super().__init__()
+        self._title = ""
+        self._artist = ""
+        self._cover = None
+        self._stack_above = False
+        self._title_font = _font(14, QFont.Weight.DemiBold)
+        self._artist_font = _font(12)
+
+    def set_track(self, title, artist, cover=None):
+        self._title = (title or "").strip() or "Без названия"
+        self._artist = (artist or "").strip()
+        self._cover = cover
+        fm_t = QFontMetrics(self._title_font)
+        fm_a = QFontMetrics(self._artist_font)
+        text_w = max(
+            fm_t.horizontalAdvance(self._title),
+            min(fm_a.horizontalAdvance(self._artist), 330),
+        )
+        text_w = max(90, min(text_w, 330))
+        self.setFixedSize(int(12 + 52 + 12 + text_w + 18), 76)
+        self.update()
+
+    def _compute_home(self):
+        avail = QGuiApplication.primaryScreen().availableGeometry()
+        lift = 76 if self._stack_above else 0
+        self._home = QPoint(avail.left() + 26, avail.bottom() - self.height() - 24 - lift)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self._paint_card(p)
+
+        art_rect = QRectF(12.0, 12.0, 52.0, 52.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(art_rect, 12.0, 12.0)
+        p.save()
+        p.setClipPath(clip)
+        if self._cover is not None and not self._cover.isNull():
+            size = int(art_rect.width())
+            scaled = self._cover.scaled(
+                size,
+                size,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - size) // 2)
+            sy = max(0, (scaled.height() - size) // 2)
+            p.drawPixmap(int(art_rect.x()), int(art_rect.y()), scaled, sx, sy, size, size)
+        else:
+            grad = QLinearGradient(art_rect.topLeft(), art_rect.bottomRight())
+            grad.setColorAt(0.0, QColor(255, 112, 178))
+            grad.setColorAt(1.0, QColor(120, 84, 255))
+            p.fillRect(art_rect, QBrush(grad))
+            p.setFont(_font(28, QFont.Weight.Bold))
+            p.setPen(QColor(255, 255, 255, 238))
+            p.drawText(art_rect, int(Qt.AlignmentFlag.AlignCenter), "♪")
+        p.restore()
+
+        x = 76.0
+        avail_w = float(self.width()) - x - 14.0
+        fm_t = QFontMetrics(self._title_font)
+        title = fm_t.elidedText(self._title, Qt.TextElideMode.ElideRight, int(avail_w))
+        p.setFont(self._title_font)
+        p.setPen(TEXT_MAIN)
+        p.drawText(
+            QRectF(x, 14.0, avail_w, 26.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            title,
+        )
+
+        fm_a = QFontMetrics(self._artist_font)
+        artist = fm_a.elidedText(self._artist, Qt.TextElideMode.ElideRight, int(avail_w))
+        p.setFont(self._artist_font)
+        p.setPen(TEXT_DIM)
+        p.drawText(
+            QRectF(x, 40.0, avail_w, 22.0),
+            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+            artist,
         )
 
 
@@ -1170,16 +1272,204 @@ def active_consent_apps(subkey):
 
 
 # ---------------------------------------------------------------------------
+#  Wi-Fi: подключение / отключение (netsh wlan show interfaces)
+# ---------------------------------------------------------------------------
+
+
+def _decode_console(raw):
+    for enc in ("utf-8", "cp866", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_wifi_output(text):
+    """Возвращает имя сети (SSID), если Wi-Fi подключён, иначе None."""
+    ssid = None
+    for line in text.splitlines():
+        m = re.match(r"^\s*SSID\s*:\s*(.*?)\s*$", line)
+        if m:
+            val = m.group(1).strip()
+            if val:
+                ssid = val
+    return ssid
+
+
+def read_wifi_state():
+    """(connected, ssid) или None, если netsh не ответил."""
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["netsh", "wlan", "show", "interfaces"],
+            capture_output=True,
+            creationflags=flags,
+            timeout=4,
+        )
+        if res.returncode != 0:
+            return None
+        ssid = parse_wifi_output(_decode_console(res.stdout))
+        return (ssid is not None, ssid or "")
+    except Exception:
+        return None
+
+
+class WifiWatcher(QObject):
+    changed = pyqtSignal(object)  # (connected, ssid, old_ssid)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="wifi-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _run(self):
+        try:
+            last = read_wifi_state()
+            if last is None:
+                last = (False, "")
+            log("WIFI initial connected=%s ssid=%r" % (last[0], last[1]))
+            while not self._stop.wait(2.5):
+                cur = read_wifi_state()
+                if cur is None or cur == last:
+                    continue
+                old = last
+                last = cur
+                log("WIFI %r -> %r" % (old, cur))
+                self.changed.emit((cur[0], cur[1], old[1]))
+        except Exception as exc:
+            log("wifi watcher error: %r" % (exc,))
+
+
+# ---------------------------------------------------------------------------
+#  Музыка: Windows SMTC — что играет сейчас (название, исполнитель, обложка)
+# ---------------------------------------------------------------------------
+
+
+class MediaWatcher(QObject):
+    track_changed = pyqtSignal(object)  # {"title", "artist", "thumb": bytes|None}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="media-watcher", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.5)
+
+    def _run(self):
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0x0)  # COINIT_MULTITHREADED
+        except Exception:
+            pass
+        try:
+            asyncio.run(self._loop())
+        except Exception as exc:
+            log("media watcher stopped: %r" % (exc,))
+        finally:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+    async def _loop(self):
+        try:
+            from winrt.windows.media.control import (
+                GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+                GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+            )
+            from winrt.windows.storage.streams import DataReader
+        except Exception as exc:
+            log("media: winrt unavailable: %r" % (exc,))
+            return
+
+        log("MUSIC watcher started")
+        mgr = None
+        last_playing = False
+        last_key = None
+        errors = 0
+        while not self._stop.is_set():
+            try:
+                if mgr is None:
+                    mgr = await MediaManager.request_async()
+                cur = mgr.get_current_session()
+                if cur is None:
+                    last_playing = False
+                    last_key = None
+                else:
+                    info = await cur.try_get_media_properties_async()
+                    status = cur.get_playback_info().playback_status
+                    playing = status == PlaybackStatus.PLAYING
+                    title = (info.title or "").strip()
+                    artist = (info.artist or "").strip()
+                    key = (title, artist)
+                    if playing and (not last_playing or key != last_key):
+                        thumb = None
+                        try:
+                            if info.thumbnail is not None:
+                                stream = await info.thumbnail.open_read_async()
+                                size = int(stream.size)
+                                if 0 < size <= 2_000_000:
+                                    reader = DataReader(stream.get_input_stream_at(0))
+                                    await reader.load_async(size)
+                                    thumb = bytes(reader.read_buffer(size))
+                        except Exception as exc:
+                            log("media thumb error: %r" % (exc,))
+                        if title or artist:
+                            log(
+                                "MUSIC track title=%r artist=%r thumb=%s"
+                                % (title, artist, len(thumb) if thumb else 0)
+                            )
+                            self.track_changed.emit(
+                                {"title": title, "artist": artist, "thumb": thumb}
+                            )
+                    last_playing = playing
+                    last_key = key
+                errors = 0
+            except Exception as exc:
+                errors += 1
+                if errors <= 3 or errors % 20 == 0:
+                    log("media poll error #%d: %r" % (errors, exc))
+                if errors % 10 == 0:
+                    mgr = None
+            await asyncio.sleep(1.0)
+
+
+# ---------------------------------------------------------------------------
 #  Приложение
 # ---------------------------------------------------------------------------
 
 
 class App(QObject):
-    def __init__(self):
+    def __init__(self, monitor=True):
         super().__init__()
         self.battery = BatteryToast()
         self.device = DeviceToast()
         self.low = LowBatteryToast()
+        self.wifi = DeviceToast()
+        self.music = MusicToast()
+        self.monitor = bool(monitor)
         _ensure_sounds()
 
         self._last_ac = None
@@ -1191,16 +1481,15 @@ class App(QObject):
         self._names = {}
         self._mute_until = 0.0
         self._last_shown = (None, None, 0.0)
+        self._wifi_name = ""
 
         self._power_timer = QTimer(self)
         self._power_timer.setInterval(700)
         self._power_timer.timeout.connect(self._poll_power)
-        self._power_timer.start()
 
         self._media_timer = QTimer(self)
         self._media_timer.setInterval(600)
         self._media_timer.timeout.connect(self._poll_media)
-        self._media_timer.start()
 
         self._burst = QTimer(self)
         self._burst.setSingleShot(True)
@@ -1212,7 +1501,76 @@ class App(QObject):
 
         self.watcher = DeviceWatcher(self)
         self.watcher.changed.connect(self._on_devices)
-        self.watcher.start()
+
+        self.wifi_watcher = WifiWatcher(self)
+        self.wifi_watcher.changed.connect(self._on_wifi)
+
+        self.media_watcher = MediaWatcher(self)
+        self.media_watcher.track_changed.connect(self._on_music)
+
+        if self.monitor:
+            self._power_timer.start()
+            self._media_timer.start()
+            self.watcher.start()
+            self.wifi_watcher.start()
+            self.media_watcher.start()
+
+    def shutdown(self):
+        """Останавливает опросы/watchers и прячет плашки (для демо-режима)."""
+        for timer in (self._power_timer, self._media_timer, self._burst, self._chain):
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        for watcher in (self.watcher, self.wifi_watcher, self.media_watcher):
+            try:
+                watcher.stop()
+            except Exception:
+                pass
+        for toast in (self.battery, self.device, self.low, self.wifi, self.music):
+            try:
+                toast.hide()
+                toast.deleteLater()
+            except Exception:
+                pass
+
+    # -- Wi-Fi --------------------------------------------------------------
+    def _on_wifi(self, state):
+        connected, ssid, old_ssid = state
+        if connected:
+            self._wifi_name = ssid or self._wifi_name
+            title, accent, sound = "Wi-Fi подключён", ACCENT_WIFI, "device_on"
+            name = ssid or "Сеть"
+        else:
+            title, accent, sound = "Wi-Fi отключён", ACCENT_OFF, "device_off"
+            name = old_ssid or self._wifi_name or "Подключение потеряно"
+        log("WIFI TOAST %r name=%r enabled=%s" % (title, name, WIFI_ENABLED))
+        if not WIFI_ENABLED:
+            return
+        self.wifi.set_status(title, name, accent)
+        self.wifi.present(HOLD_DEVICE_MS)
+        play_sound(sound)
+
+    # -- Музыка -------------------------------------------------------------
+    def _on_music(self, info):
+        if not MUSIC_ENABLED:
+            log("MUSIC toast skipped (disabled in settings)")
+            return
+        title = (info.get("title") or "").strip() or "Без названия"
+        artist = (info.get("artist") or "").strip()
+        cover = None
+        raw = info.get("thumb")
+        if raw:
+            try:
+                pm = QPixmap()
+                if pm.loadFromData(raw):
+                    cover = pm
+            except Exception:
+                cover = None
+        log("MUSIC TOAST %r — %r cover=%s" % (title, artist, bool(cover)))
+        self.music._stack_above = self.battery.isVisible() or self.low.isVisible()
+        self.music.set_track(title, artist, cover)
+        self.music.present(HOLD_BATTERY_MS + 800)
 
     # -- питание -----------------------------------------------------------
     def _show_low(self, percent):
@@ -1381,7 +1739,7 @@ class App(QObject):
 
 
 def run_demo(app: QApplication):
-    controller = App()
+    controller = App(monitor=False)
 
     def show_charge():
         controller.battery.set_state(True, 76)
@@ -1418,6 +1776,27 @@ def run_demo(app: QApplication):
         controller.device.present(3000)
         play_sound("device_on")
 
+    def show_wifi():
+        controller.wifi.set_status("Wi-Fi подключён", "Home 6_2 5G", ACCENT_WIFI)
+        controller.wifi.present(3000)
+        play_sound("device_on")
+
+    def show_music():
+        pm = QPixmap(104, 104)
+        pm.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        grad = QLinearGradient(0.0, 0.0, 104.0, 104.0)
+        grad.setColorAt(0.0, QColor(255, 112, 178))
+        grad.setColorAt(1.0, QColor(120, 84, 255))
+        p.fillRect(0, 0, 104, 104, QBrush(grad))
+        p.setFont(_font(44, QFont.Weight.Bold))
+        p.setPen(QColor(255, 255, 255, 235))
+        p.drawText(pm.rect(), int(Qt.AlignmentFlag.AlignCenter), "♪")
+        p.end()
+        controller.music.set_track("Название песни", "Исполнитель", pm)
+        controller.music.present(3000)
+
     QTimer.singleShot(400, show_charge)
     QTimer.singleShot(2300, show_device_on)
     QTimer.singleShot(4300, show_battery)
@@ -1425,7 +1804,9 @@ def run_demo(app: QApplication):
     QTimer.singleShot(8300, show_low)
     QTimer.singleShot(9800, show_camera)
     QTimer.singleShot(13200, show_mic)
-    QTimer.singleShot(17400, app.quit)
+    QTimer.singleShot(15600, show_wifi)
+    QTimer.singleShot(18600, show_music)
+    QTimer.singleShot(22400, app.quit)
     return controller
 
 
