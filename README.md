@@ -40,9 +40,9 @@ WAV генерируются автоматически в `%LOCALAPPDATA%\zarya
 ## 🚀 Установка и запуск
 
 1. Установить Python 3.10 или новее (галочка «Add python to PATH» не обязательна).
-2. Установить зависимости:
+2. Установить зависимости из `requirements.txt`:
    ```bat
-   py -m pip install PyQt6 winrt-Windows.Media.Control winrt-Windows.Storage.Streams winrt-Windows.Foundation winrt-Windows.Foundation.Collections
+   py -m pip install -r requirements.txt
    ```
    (`winrt-*` нужны только для уведомлений о музыке; без них остальное работает, а в лог
    пишется `media: winrt unavailable`.)
