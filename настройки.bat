@@ -1,3 +1,23 @@
 @echo off
-rem Открыть настройки «Зарядки» без консоли
+cd /d "%~dp0"
+
+where py >nul 2>&1
+if errorlevel 1 (
+    echo Python launcher "py" not found. Install Python 3.10+ from python.org
+    pause
+    exit /b 1
+)
+
+py -3 -c "import PyQt6" >nul 2>&1
+if errorlevel 1 (
+    echo Installing dependencies from requirements.txt...
+    py -3 -m pip install --disable-pip-version-check -r "%~dp0requirements.txt"
+    if errorlevel 1 (
+        echo Failed to install dependencies. Check internet and try again.
+        pause
+        exit /b 1
+    )
+)
+
+rem Open Zaryadka settings without console
 start "" pyw -3 "%~dp0settings_ui.py"
