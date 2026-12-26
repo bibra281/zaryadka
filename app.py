@@ -1412,6 +1412,7 @@ class MediaWatcher(QObject):
         mgr = None
         last_playing = False
         last_key = None
+        last_diag = "?"
         errors = 0
         while not self._stop.is_set():
             try:
@@ -1419,6 +1420,10 @@ class MediaWatcher(QObject):
                     mgr = await MediaManager.request_async()
                 cur = mgr.get_current_session()
                 if cur is None:
+                    diag = None
+                    if diag != last_diag:
+                        last_diag = diag
+                        log("media state: no active session")
                     last_playing = False
                     last_key = None
                 else:
@@ -1428,6 +1433,11 @@ class MediaWatcher(QObject):
                     title = (info.title or "").strip()
                     artist = (info.artist or "").strip()
                     key = (title, artist)
+                    diag = (int(status), title, artist, bool(info.thumbnail))
+                    if diag != last_diag:
+                        last_diag = diag
+                        log("media state: status=%r title=%r artist=%r thumb=%s"
+                            % (int(status), title, artist, diag[3]))
                     if playing and (not last_playing or key != last_key):
                         thumb = None
                         try:
