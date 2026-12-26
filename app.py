@@ -70,6 +70,7 @@ ACCENT_LOW = (QColor(255, 106, 106), QColor(196, 34, 48))
 ACCENT_CAMERA = QColor(92, 170, 255)
 ACCENT_MIC = QColor(186, 130, 255)
 ACCENT_WIFI = QColor(76, 201, 240)
+MUSIC_COLORS = (QColor(255, 112, 178), QColor(120, 84, 255))
 
 HOLD_BATTERY_MS = 2400
 HOLD_DEVICE_MS = 2800
@@ -161,7 +162,8 @@ def apply_user_settings():
     global HOLD_BATTERY_MS, HOLD_DEVICE_MS, HOLD_LOW_MS, BURST_MS
     global LOW_BATTERY_PCT, SOUND_ENABLED, SOUND_VOLUME
     global WIFI_ENABLED, MUSIC_ENABLED
-    global CARD_BG, ACCENT_CHARGE, ACCENT_BATTERY, ACCENT_LOW, ACCENT_CAMERA, ACCENT_MIC
+    global CARD_BG, ACCENT_CHARGE, ACCENT_BATTERY, ACCENT_LOW
+    global ACCENT_CAMERA, ACCENT_MIC, ACCENT_WIFI, MUSIC_COLORS
 
     s = load_user_settings()
     if not s:
@@ -186,6 +188,7 @@ def apply_user_settings():
 
     ACCENT_CAMERA = _parse_color(s.get("camera_color"), ACCENT_CAMERA)
     ACCENT_MIC = _parse_color(s.get("mic_color"), ACCENT_MIC)
+    ACCENT_WIFI = _parse_color(s.get("wifi_color"), ACCENT_WIFI)
 
     def pair(key, current):
         vals = s.get(key)
@@ -199,6 +202,7 @@ def apply_user_settings():
     ACCENT_CHARGE = pair("charge_colors", ACCENT_CHARGE)
     ACCENT_BATTERY = pair("battery_colors", ACCENT_BATTERY)
     ACCENT_LOW = pair("low_colors", ACCENT_LOW)
+    MUSIC_COLORS = pair("music_colors", MUSIC_COLORS)
     log("settings applied: %r" % (sorted(s.keys()),))
 
 
@@ -687,8 +691,8 @@ class MusicToast(Toast):
             p.drawPixmap(int(art_rect.x()), int(art_rect.y()), scaled, sx, sy, size, size)
         else:
             grad = QLinearGradient(art_rect.topLeft(), art_rect.bottomRight())
-            grad.setColorAt(0.0, QColor(255, 112, 178))
-            grad.setColorAt(1.0, QColor(120, 84, 255))
+            grad.setColorAt(0.0, MUSIC_COLORS[0])
+            grad.setColorAt(1.0, MUSIC_COLORS[1])
             p.fillRect(art_rect, QBrush(grad))
             p.setFont(_font(28, QFont.Weight.Bold))
             p.setPen(QColor(255, 255, 255, 238))
@@ -1787,8 +1791,8 @@ def run_demo(app: QApplication):
         p = QPainter(pm)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         grad = QLinearGradient(0.0, 0.0, 104.0, 104.0)
-        grad.setColorAt(0.0, QColor(255, 112, 178))
-        grad.setColorAt(1.0, QColor(120, 84, 255))
+        grad.setColorAt(0.0, MUSIC_COLORS[0])
+        grad.setColorAt(1.0, MUSIC_COLORS[1])
         p.fillRect(0, 0, 104, 104, QBrush(grad))
         p.setFont(_font(44, QFont.Weight.Bold))
         p.setPen(QColor(255, 255, 255, 235))

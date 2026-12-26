@@ -49,9 +49,11 @@ DEFAULTS = {
     "card_opacity": 236,
     "camera_color": "#5caaff",
     "mic_color": "#ba82ff",
+    "wifi_color": "#4cc9f0",
     "charge_colors": ["#38e88d", "#10a860"],
     "battery_colors": ["#ffbe5c", "#e27e22"],
     "low_colors": ["#ff6a6a", "#c42230"],
+    "music_colors": ["#ff70b2", "#7854ff"],
 }
 
 # (ключ, минимум, максимум, шаг, подпись, формат значения)
@@ -87,6 +89,7 @@ def load_settings():
     data["charge_colors"] = list(DEFAULTS["charge_colors"])
     data["battery_colors"] = list(DEFAULTS["battery_colors"])
     data["low_colors"] = list(DEFAULTS["low_colors"])
+    data["music_colors"] = list(DEFAULTS["music_colors"])
     try:
         with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -104,7 +107,8 @@ def load_settings():
     data["card_opacity"] = int(round(_clamp(raw.get("card_opacity"), 100, 255, DEFAULTS["card_opacity"])))
     data["camera_color"] = _valid_color(raw.get("camera_color"), DEFAULTS["camera_color"])
     data["mic_color"] = _valid_color(raw.get("mic_color"), DEFAULTS["mic_color"])
-    for key in ("charge_colors", "battery_colors", "low_colors"):
+    data["wifi_color"] = _valid_color(raw.get("wifi_color"), DEFAULTS["wifi_color"])
+    for key in ("charge_colors", "battery_colors", "low_colors", "music_colors"):
         vals = raw.get(key)
         if isinstance(vals, (list, tuple)) and len(vals) == 2:
             data[key] = [
@@ -404,7 +408,7 @@ class SettingsWindow(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowTitle("Настройки — Зарядка")
-        self.setFixedSize(700, 930)
+        self.setFixedSize(700, 990)
         self.setStyleSheet(QSS)
 
         root = QVBoxLayout(self)
@@ -484,11 +488,16 @@ class SettingsWindow(QWidget):
         color_card, color_layout = self._card("Цвета и прозрачность")
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
         color_layout.addLayout(grid)
 
         self.camera_btn = ColorButton(DEFAULTS["camera_color"], "Цвет точки «Камера»")
         self.mic_btn = ColorButton(DEFAULTS["mic_color"], "Цвет точки «Микрофон»")
+        self.wifi_btn = ColorButton(DEFAULTS["wifi_color"], "Цвет точки «Wi-Fi»")
+        self.music_btns = [
+            ColorButton(DEFAULTS["music_colors"][0], "Иконка музыки — верх"),
+            ColorButton(DEFAULTS["music_colors"][1], "Иконка музыки — низ"),
+        ]
         self.charge_btns = [
             ColorButton(DEFAULTS["charge_colors"][0], "Градиент зарядки — верх"),
             ColorButton(DEFAULTS["charge_colors"][1], "Градиент зарядки — низ"),
@@ -507,6 +516,8 @@ class SettingsWindow(QWidget):
         self._add_color_row(grid, 2, "Зарядка (градиент)", self.charge_btns)
         self._add_color_row(grid, 3, "От батареи (градиент)", self.battery_btns)
         self._add_color_row(grid, 4, "Критический заряд (градиент)", self.low_btns)
+        self._add_color_row(grid, 5, "Wi-Fi (точка)", [self.wifi_btn])
+        self._add_color_row(grid, 6, "Музыка (иконка, градиент)", self.music_btns)
 
         self.opacity_row = SliderRow("Плотность карточек", 100, 255, 5, "alpha")
         color_layout.addSpacing(2)
@@ -599,6 +610,9 @@ class SettingsWindow(QWidget):
         self.opacity_row.set_value(int(data["card_opacity"]))
         self.camera_btn.set_color(data["camera_color"])
         self.mic_btn.set_color(data["mic_color"])
+        self.wifi_btn.set_color(data["wifi_color"])
+        for btn, val in zip(self.music_btns, data["music_colors"]):
+            btn.set_color(val)
         for btn, val in zip(self.charge_btns, data["charge_colors"]):
             btn.set_color(val)
         for btn, val in zip(self.battery_btns, data["battery_colors"]):
@@ -620,6 +634,8 @@ class SettingsWindow(QWidget):
             "card_opacity": self.opacity_row.value(),
             "camera_color": self.camera_btn.color(),
             "mic_color": self.mic_btn.color(),
+            "wifi_color": self.wifi_btn.color(),
+            "music_colors": [b.color() for b in self.music_btns],
             "charge_colors": [b.color() for b in self.charge_btns],
             "battery_colors": [b.color() for b in self.battery_btns],
             "low_colors": [b.color() for b in self.low_btns],
@@ -730,7 +746,7 @@ class SettingsWindow(QWidget):
 
 def load_settings_from_defaults():
     data = dict(DEFAULTS)
-    for key in ("charge_colors", "battery_colors", "low_colors"):
+    for key in ("charge_colors", "battery_colors", "low_colors", "music_colors"):
         data[key] = list(DEFAULTS[key])
     return data
 
