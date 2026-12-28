@@ -81,6 +81,8 @@ SOUND_ENABLED = True
 SOUND_VOLUME = 0.22
 WIFI_ENABLED = True
 MUSIC_ENABLED = True
+STARTUP_GREETING_ENABLED = True
+GREETING_DELAY_MS = 800
 
 TOAST_FLAGS = (
     Qt.WindowType.FramelessWindowHint
@@ -161,7 +163,7 @@ def apply_user_settings():
     """Накладывает settings.json на константы модуля (неизвестные ключи игнорируются)."""
     global HOLD_BATTERY_MS, HOLD_DEVICE_MS, HOLD_LOW_MS, BURST_MS
     global LOW_BATTERY_PCT, SOUND_ENABLED, SOUND_VOLUME
-    global WIFI_ENABLED, MUSIC_ENABLED
+    global WIFI_ENABLED, MUSIC_ENABLED, STARTUP_GREETING_ENABLED
     global CARD_BG, ACCENT_CHARGE, ACCENT_BATTERY, ACCENT_LOW
     global ACCENT_CAMERA, ACCENT_MIC, ACCENT_WIFI, MUSIC_COLORS
 
@@ -181,6 +183,8 @@ def apply_user_settings():
         WIFI_ENABLED = bool(s["wifi_enabled"])
     if "music_enabled" in s:
         MUSIC_ENABLED = bool(s["music_enabled"])
+    if "startup_greeting_enabled" in s:
+        STARTUP_GREETING_ENABLED = bool(s["startup_greeting_enabled"])
 
     if "card_opacity" in s:
         alpha = int(round(_clamp(s.get("card_opacity"), 100, 255, CARD_BG.alpha())))
@@ -1475,6 +1479,25 @@ class MediaWatcher(QObject):
 # ---------------------------------------------------------------------------
 
 
+def get_display_username():
+    """Имя пользователя Windows: отображаемое, если задано, иначе логин."""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        size = wintypes.ULONG(256)
+        fn = ctypes.windll.secur32.GetUserNameExW
+        fn.argtypes = [wintypes.ULONG, wintypes.LPWSTR, ctypes.POINTER(wintypes.ULONG)]
+        fn.restype = wintypes.BOOLEAN
+        if fn(3, buf, ctypes.byref(size)) and buf.value.strip():  # NameDisplay
+            return buf.value.strip()
+    except Exception:
+        pass
+    try:
+        user = os.environ.get("USERNAME") or os.getlogin()
+    except Exception:
+        user = ""
+    return (user or "пользователь").strip()
+
+
 class App(QObject):
     def __init__(self, monitor=True):
         super().__init__()
@@ -1528,6 +1551,7 @@ class App(QObject):
             self.watcher.start()
             self.wifi_watcher.start()
             self.media_watcher.start()
+            QTimer.singleShot(GREETING_DELAY_MS, self._show_greeting)
 
     def shutdown(self):
         """Останавливает опросы/watchers и прячет плашки (для демо-режима)."""
@@ -1547,6 +1571,16 @@ class App(QObject):
                 toast.deleteLater()
             except Exception:
                 pass
+
+    # -- приветствие при запуске / входе в систему --------------------------
+    def _show_greeting(self):
+        if not STARTUP_GREETING_ENABLED:
+            log("GREETING skipped (disabled in settings)")
+            return
+        title = "Здравствуйте, %s!" % get_display_username()
+        log("GREETING TOAST %r" % title)
+        self.device.set_status(title, "Приложение работает в фоне", ACCENT_OK)
+        self.device.present(HOLD_DEVICE_MS)
 
     # -- Wi-Fi --------------------------------------------------------------
     def _on_wifi(self, state):

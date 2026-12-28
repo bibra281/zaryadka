@@ -46,6 +46,7 @@ DEFAULTS = {
     "sound_volume": 0.22,
     "wifi_enabled": True,
     "music_enabled": True,
+    "startup_greeting_enabled": True,
     "card_opacity": 236,
     "camera_color": "#5caaff",
     "mic_color": "#ba82ff",
@@ -100,7 +101,7 @@ def load_settings():
 
     for key, lo, hi, _step, _label, _fmt in SLIDERS:
         data[key] = int(round(_clamp(raw.get(key), lo, hi, DEFAULTS[key])))
-    for key in ("sound_enabled", "wifi_enabled", "music_enabled"):
+    for key in ("sound_enabled", "wifi_enabled", "music_enabled", "startup_greeting_enabled"):
         if key in raw:
             data[key] = bool(raw[key])
     data["sound_volume"] = round(_clamp(raw.get("sound_volume"), 0.0, 1.0, DEFAULTS["sound_volume"]), 3)
@@ -408,7 +409,7 @@ class SettingsWindow(QWidget):
         super().__init__()
         self.setObjectName("root")
         self.setWindowTitle("Настройки — Зарядка")
-        self.setFixedSize(700, 990)
+        self.setFixedSize(700, 1020)
         self.setStyleSheet(QSS)
 
         root = QVBoxLayout(self)
@@ -482,6 +483,11 @@ class SettingsWindow(QWidget):
             erow.addWidget(cb)
         erow.addStretch(1)
         events_layout.addLayout(erow)
+        self.greeting_cb = QCheckBox(
+            "Приветствие при входе в систему («Здравствуйте, имя!» · «Приложение работает в фоне»)"
+        )
+        self.greeting_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        events_layout.addWidget(self.greeting_cb)
         root.addWidget(events_card)
 
         # --- Цвета ------------------------------------------------------------
@@ -607,6 +613,7 @@ class SettingsWindow(QWidget):
         self._update_sound_enabled(data["sound_enabled"])
         self.wifi_cb.setChecked(bool(data["wifi_enabled"]))
         self.music_cb.setChecked(bool(data["music_enabled"]))
+        self.greeting_cb.setChecked(bool(data["startup_greeting_enabled"]))
         self.opacity_row.set_value(int(data["card_opacity"]))
         self.camera_btn.set_color(data["camera_color"])
         self.mic_btn.set_color(data["mic_color"])
@@ -631,6 +638,7 @@ class SettingsWindow(QWidget):
             "sound_volume": round(self.volume_row.value() / 100.0, 2),
             "wifi_enabled": bool(self.wifi_cb.isChecked()),
             "music_enabled": bool(self.music_cb.isChecked()),
+            "startup_greeting_enabled": bool(self.greeting_cb.isChecked()),
             "card_opacity": self.opacity_row.value(),
             "camera_color": self.camera_btn.color(),
             "mic_color": self.mic_btn.color(),
