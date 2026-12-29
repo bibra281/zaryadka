@@ -568,6 +568,7 @@ class LowBatteryToast(Toast):
 class DeviceToast(Toast):
     offset_in = QPoint(0, -22)
     offset_out = QPoint(0, -26)
+    _live = []
 
     def __init__(self):
         super().__init__()
@@ -576,6 +577,37 @@ class DeviceToast(Toast):
         self._accent = ACCENT_OK
         self._title_font = _font(15, QFont.Weight.DemiBold)
         self._name_font = _font(13)
+        DeviceToast._live.append(self)
+
+    def dismiss(self):
+        """Сразу убрать плашку (без анимации), чтобы не налезала на новую."""
+        try:
+            self._hold.stop()
+        except Exception:
+            pass
+        for name in ("_anim_in", "_anim_out"):
+            anim = getattr(self, name, None)
+            if anim is not None:
+                try:
+                    anim.stop()
+                except Exception:
+                    pass
+                setattr(self, name, None)
+        self.setWindowOpacity(0.0)
+        self.hide()
+
+    def present(self, hold_ms):
+        # Верхняя плашка одна: если уже висит другая (устройство/камера/микрофон/Wi-Fi) —
+        # убираем её сразу, иначе две карточки накладываются друг на друга.
+        for other in list(DeviceToast._live):
+            if other is self:
+                continue
+            try:
+                if other.isVisible():
+                    other.dismiss()
+            except RuntimeError:
+                pass
+        super().present(hold_ms)
 
     def set_status(self, title, subtitle, accent):
         """Любая верхняя плашка: заголовок, подпись, цвет точки."""
